@@ -215,3 +215,106 @@ class TestKeychron(unittest.TestCase):
         self.assertTrue(kb.select_keychron_analog_profile(1))
         self.assertEqual(kb._test_sent_pkts[-1][:3], struct.pack("BBB", 0xA9, 0x11, 1))
 
+
+
+class _FakeAnalog:
+    """Minimal ProtocolKeychron host answering analog requests from a profile image."""
+
+    def __new__(cls, profile, rows, cols, calib_reply=None):
+        from protocol.keychron import ProtocolKeychron
+
+        class Host(ProtocolKeychron):
+            pass
+
+        host = Host()
+        host.rows, host.cols = rows, cols
+        host.dev = None
+        host.sent = []
+
+        def usb_send(dev, data, retries=1):
+            host.sent.append(bytes(data))
+            if data[1] == 0x12:  # AMC_GET_PROFILE_RAW
+                offset = data[3] | (data[4] << 8)
+                size = data[5]
+                chunk = profile[offset:offset + size]
+                return bytes(data[:6]) + chunk + b"\x00" * (26 - len(chunk))
+            if data[1] == 0x41 and calib_reply is not None:  # AMC_GET_CALIBRATE_STATE
+                return calib_reply
+            return bytes(data[:2]) + b"\x00" * 30
+
+        host.usb_send = usb_send
+        return host
+
+
+def _key_cfg(mode, act_pt, sens, rls, adv_mode=0, adv_data=0):
+    b0 = (mode & 3) | ((act_pt & 0x3F) << 2)
+    b1 = (sens & 0x3F) | ((rls & 3) << 6)
+    b2 = ((rls >> 2) & 0x0F) | ((adv_mode & 0x0F) << 4)
+    return bytes([b0, b1, b2, adv_data])
+
+
+class TestKeychronAnalogParsing(unittest.TestCase):
+    def test_key_configs_inherit_global(self):
+        rows, cols = 1, 3
+        profile = _key_cfg(2, 15, 4, 5)  # global: rapid, 1.5mm
+        profile += _key_cfg(0, 0, 0, 0)  # key (0,0): global
+        profile += _key_cfg(1, 30, 0, 0, adv_mode=3, adv_data=2)  # DKS slot 2
+        profile += _key_cfg(1, 25, 6, 7, adv_mode=4, adv_data=13)  # gamepad
+        kb = _FakeAnalog(profile, rows, cols)
+        cfgs = kb.get_keychron_analog_key_configs(0)
+
+        self.assertEqual(cfgs[(0, 0)]["mode"], 0)  # stays Global
+        self.assertEqual(cfgs[(0, 0)]["actuation_point"], 15)
+        self.assertEqual(cfgs[(0, 0)]["sensitivity"], 4)
+        self.assertEqual(cfgs[(0, 0)]["release_sensitivity"], 5)
+
+        self.assertEqual(cfgs[(0, 1)]["actuation_point"], 30)
+        self.assertEqual(cfgs[(0, 1)]["sensitivity"], 4)  # inherited
+        self.assertEqual(cfgs[(0, 1)]["adv_mode"], 3)  # AKM_DKS stored in profile
+        self.assertEqual(cfgs[(0, 1)]["adv_mode_data"], 2)
+
+        self.assertEqual(cfgs[(0, 2)]["release_sensitivity"], 7)
+        self.assertEqual(cfgs[(0, 2)]["adv_mode"], 4)
+        self.assertEqual(cfgs[(0, 2)]["js_axis"], 13)
+
+    def test_calibration_state_rows(self):
+        reply = bytes([0xA9, 0x41, 0x03, 0x03, 0x05, 0x00, 0x00, 0xFF, 0xFF, 0x01])
+        reply += b"\x00" * (32 - len(reply))
+        kb = _FakeAnalog(b"", 2, 20, calib_reply=reply)
+        state = kb.get_keychron_calibration_state()
+        self.assertEqual(state["calibrated"], 3)
+        self.assertEqual(state["state"], 3)
+        self.assertEqual(state["rows"], [0x000005, 0x01FFFF])
+
+    def test_calibration_missing_keys(self):
+        from protocol.keychron import calibration_missing_keys
+
+        keys = [(0, 0), (0, 2), (1, 16)]
+        self.assertEqual(calibration_missing_keys(keys, [0b101, 1 << 16]), [])
+        self.assertEqual(calibration_missing_keys(keys, [0b001]), [(0, 2), (1, 16)])
+
+
+class TestKeychronDksAllocation(unittest.TestCase):
+    def test_reuse_and_first_free(self):
+        from protocol.keychron import allocate_dks_slots
+
+        cfgs = {
+            (0, 0): {"adv_mode": 3, "adv_mode_data": 1},  # DKS in slot 1
+            (0, 1): {"adv_mode": 0, "adv_mode_data": 0},
+            (0, 2): {"adv_mode": 4, "adv_mode_data": 0},  # gamepad, not DKS
+            (0, 3): {"adv_mode": 0, "adv_mode_data": 0},
+        }
+        slots = allocate_dks_slots([(0, 1), (0, 0), (0, 3)], cfgs, 4)
+        self.assertEqual(slots, {(0, 0): 1, (0, 1): 0, (0, 3): 2})
+
+    def test_space_full(self):
+        from protocol.keychron import allocate_dks_slots, DksSpaceFull
+
+        cfgs = {
+            (0, 0): {"adv_mode": 3, "adv_mode_data": 0},
+            (0, 1): {"adv_mode": 3, "adv_mode_data": 1},
+        }
+        # Existing DKS keys can still be edited when the space is full
+        self.assertEqual(allocate_dks_slots([(0, 1)], cfgs, 2), {(0, 1): 1})
+        with self.assertRaises(DksSpaceFull):
+            allocate_dks_slots([(0, 2)], cfgs, 2)

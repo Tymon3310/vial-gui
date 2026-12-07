@@ -60,8 +60,14 @@ from protocol.keychron import (
     OKMC_ACTION_NONE,
     GC_AXIS_NAMES,
     GC_AXIS_MAX,
+    GC_MASK_XINPUT,
+    GC_MASK_TYPING,
+    DksSpaceFull,
+    allocate_dks_slots,
+    calibration_missing_keys,
 )
 import sys
+import time
 
 from util import tr
 from vial_device import VialKeyboard
@@ -132,11 +138,13 @@ def _ask_question(parent, title, text, on_yes):
 class AnalogMatrixEditor(BasicEditor):
     """Editor for Analog Matrix (Hall Effect) keyboard settings."""
 
-    def __init__(self):
+    def __init__(self, layout_editor=None):
         super().__init__()
         self.keyboard = None
+        self.layout_editor = layout_editor
         self.realtime_timer = None
         self.calibration_timer = None
+        self._calib_all_done_at = None
 
         # Main tab widget
         self.tabs = QTabWidget()
@@ -251,7 +259,12 @@ class AnalogMatrixEditor(BasicEditor):
         global_layout.addWidget(info_label)
 
         # Keyboard visualization widget
-        self.actuation_keyboard = ActuationKeyboardWidget(None)
+        # The layout editor is needed to show the selected layout options
+        # (KeyboardWidget.place_widgets crashes without one on boards that
+        # have layout options).
+        self.actuation_keyboard = ActuationKeyboardWidget(self.layout_editor)
+        if self.layout_editor is not None:
+            self.layout_editor.changed.connect(self._on_layout_changed)
         self.actuation_keyboard.setMinimumHeight(250)
         self.actuation_keyboard.key_selected.connect(self._on_perkey_key_selected)
         self.actuation_keyboard.key_deselected.connect(self._on_perkey_key_deselected)
@@ -626,7 +639,9 @@ class AnalogMatrixEditor(BasicEditor):
                 "AnalogMatrix",
                 "Dynamic Keystroke (DKS) allows assigning up to 4 keycodes to a key,\n"
                 "triggered at different travel depths (shallow press/release, deep press/release).\n"
-                "Select a DKS slot, configure the travel thresholds and keycodes, then click Apply.",
+                "Pick a slot to load its settings, edit the travel thresholds and keycodes, then\n"
+                "assign them to the keys selected in the Actuation tab. A key that already has\n"
+                "DKS keeps its slot; other keys get the first free slot.",
             )
         )
         info_label.setWordWrap(True)
@@ -634,7 +649,7 @@ class AnalogMatrixEditor(BasicEditor):
 
         # Slot selector
         slot_layout = QHBoxLayout()
-        slot_layout.addWidget(QLabel(tr("AnalogMatrix", "DKS Slot:")))
+        slot_layout.addWidget(QLabel(tr("AnalogMatrix", "Load from slot:")))
         self.dks_slot_selector = QComboBox()
         self.dks_slot_selector.currentIndexChanged.connect(self._on_dks_slot_changed)
         slot_layout.addWidget(self.dks_slot_selector)
@@ -756,8 +771,8 @@ class AnalogMatrixEditor(BasicEditor):
         self.btn_dks_assign.setToolTip(
             tr(
                 "AnalogMatrix",
-                "Apply this DKS slot config to the firmware and assign it\n"
-                "to all keys currently selected in the Actuation tab.",
+                "Write this DKS config to the keys currently selected in the\n"
+                "Actuation tab (each key gets its own slot).",
             )
         )
         self.btn_dks_assign.clicked.connect(self._apply_dks_to_selected)
@@ -788,12 +803,20 @@ class AnalogMatrixEditor(BasicEditor):
         mode_group = QGroupBox(tr("AnalogMatrix", "Game Controller Mode"))
         mode_layout = QHBoxLayout()
 
-        mode_layout.addWidget(QLabel(tr("AnalogMatrix", "Mode:")))
-        self.gc_mode = QComboBox()
-        self.gc_mode.addItem(tr("AnalogMatrix", "Disabled"), 0)
-        self.gc_mode.addItem(tr("AnalogMatrix", "Enabled"), 1)
-        self.gc_mode.currentIndexChanged.connect(self.on_gc_mode_changed)
-        mode_layout.addWidget(self.gc_mode)
+        # Firmware mode is a bitmask: bit0 = XInput (instead of HID
+        # joystick), bit1 = gamepad keys also send their keycodes
+        self.gc_xinput = QCheckBox(tr("AnalogMatrix", "XInput mode"))
+        self.gc_xinput.setToolTip(
+            tr("AnalogMatrix", "Report as an XInput controller instead of a HID joystick")
+        )
+        self.gc_xinput.toggled.connect(self.on_gc_mode_changed)
+        mode_layout.addWidget(self.gc_xinput)
+        self.gc_typing = QCheckBox(tr("AnalogMatrix", "Keys also type"))
+        self.gc_typing.setToolTip(
+            tr("AnalogMatrix", "Gamepad keys also send their normal keycodes")
+        )
+        self.gc_typing.toggled.connect(self.on_gc_mode_changed)
+        mode_layout.addWidget(self.gc_typing)
         mode_layout.addStretch()
 
         mode_group.setLayout(mode_layout)
@@ -853,18 +876,15 @@ class AnalogMatrixEditor(BasicEditor):
             settings = self.actuation_keyboard.get_key_setting(row, col)
             if settings:
                 self._updating = True
-                # Synthesize effective UI mode from base mode + adv_mode
-                # Firmware stores mode (2-bit: 0=global, 1=regular, 2=rapid)
-                # and adv_mode (0=clear, 1=DKS, 2=gamepad, 3=toggle) separately,
-                # but the UI combo uses synthetic AKM_* values
+                # Effective UI mode: the firmware stores the basic mode
+                # (0=global, 1=regular, 2=rapid) and the advance mode
+                # separately. The profile stores the advance mode as
+                # AKM_DKS/AKM_GAMEPAD/AKM_TOGGLE (3/4/5), not as the
+                # ADV_MODE_* request codes, and it overrides the basic mode.
                 base_mode = settings.get("mode", AKM_REGULAR)
-                adv_mode = settings.get("adv_mode", ADV_MODE_CLEAR)
-                if adv_mode == ADV_MODE_OKMC:
-                    effective_mode = AKM_DKS
-                elif adv_mode == ADV_MODE_GAME_CONTROLLER:
-                    effective_mode = AKM_GAMEPAD
-                elif adv_mode == ADV_MODE_TOGGLE:
-                    effective_mode = AKM_TOGGLE
+                adv_mode = settings.get("adv_mode", 0)
+                if adv_mode in (AKM_DKS, AKM_GAMEPAD, AKM_TOGGLE):
+                    effective_mode = adv_mode
                 else:
                     effective_mode = base_mode
                 idx = self.key_mode.findData(effective_mode)
@@ -931,7 +951,11 @@ class AnalogMatrixEditor(BasicEditor):
                 ok = self.keyboard.set_keychron_analog_advance_mode_gamepad(
                     profile, row, col, js_axis
                 )
-                if not ok:
+                if ok:
+                    self.actuation_keyboard.set_key_adv_mode(
+                        row, col, AKM_GAMEPAD, js_axis
+                    )
+                else:
                     errors.append((row, col))
             if errors:
                 _show_warning(
@@ -957,7 +981,9 @@ class AnalogMatrixEditor(BasicEditor):
                 ok = self.keyboard.set_keychron_analog_advance_mode_toggle(
                     profile, row, col
                 )
-                if not ok:
+                if ok:
+                    self.actuation_keyboard.set_key_adv_mode(row, col, AKM_TOGGLE)
+                else:
                     errors.append((row, col))
             if errors:
                 _show_warning(
@@ -989,9 +1015,7 @@ class AnalogMatrixEditor(BasicEditor):
             )
             return
 
-        act_pt = int(round(self.actuation_point.value() * 10))
-        sens = int(round(self.rt_sensitivity.value() * 10))
-        rls_sens = int(round(self.rt_release_sensitivity.value() * 10))
+        act_pt, sens, rls_sens = self._travel_values(mode)
 
         # Build per-row 24-bit column bitmasks for selected keys.
         # Firmware expects row_mask[MATRIX_ROWS], each a 24-bit LE value
@@ -1010,11 +1034,22 @@ class AnalogMatrixEditor(BasicEditor):
         )
 
         if success:
-            # Update local visualization
+            # In firmware an advance mode (DKS/Gamepad/Toggle) overrides the
+            # basic mode, so choosing Regular/Rapid/Global for such a key
+            # has to clear its advance mode, otherwise nothing changes.
             for row, col in selected:
-                self.actuation_keyboard.set_key_setting(
-                    row, col, mode, act_pt, sens, rls_sens
-                )
+                cfg = self.actuation_keyboard.get_key_setting(row, col) or {}
+                if cfg.get("adv_mode"):
+                    if self.keyboard.set_keychron_analog_advance_mode_clear(
+                        profile, row, col
+                    ):
+                        self.actuation_keyboard.set_key_adv_mode(row, col, 0)
+                    else:
+                        success = False
+            # Re-read so keys set to Global show the inherited values
+            self._reload_key_settings()
+            self._refresh_dks_slot_labels()
+        if success:
             _show_info(
                 self.tabs,
                 tr("AnalogMatrix", "Applied"),
@@ -1029,12 +1064,32 @@ class AnalogMatrixEditor(BasicEditor):
                 tr("AnalogMatrix", "Failed to apply settings."),
             )
 
+    def _travel_values(self, mode):
+        """Actuation values (0.1 mm units) to send for a basic mode.
+
+        Global mode sends 0 for every value: firmware then takes them from
+        the profile's global slot (update_key_config).
+        """
+        if mode == AKM_GLOBAL:
+            return 0, 0, 0
+        return (
+            int(round(self.actuation_point.value() * 10)),
+            int(round(self.rt_sensitivity.value() * 10)),
+            int(round(self.rt_release_sensitivity.value() * 10)),
+        )
+
     def _refresh_perkey_settings(self):
         """Refresh per-key settings from keyboard."""
         if not self.keyboard:
             return
-        # Re-read and setup the keyboard widget with fresh settings
-        self._setup_actuation_keyboard()
+        self._reload_key_settings()
+
+    def _on_layout_changed(self):
+        """Layout options changed: show the matching keys."""
+        if self.keyboard is None:
+            return
+        self.actuation_keyboard.update_layout()
+        self.actuation_keyboard.update()
 
     def _setup_actuation_keyboard(self):
         """Setup the actuation keyboard widget with current layout."""
@@ -1045,7 +1100,14 @@ class AnalogMatrixEditor(BasicEditor):
         if hasattr(self.keyboard, "keys"):
             encoders = getattr(self.keyboard, "encoders", [])
             self.actuation_keyboard.set_keys(self.keyboard.keys, encoders)
+        self.actuation_keyboard.selected_keys.clear()
 
+        self._reload_key_settings()
+
+    def _reload_key_settings(self):
+        """Re-read the per-key settings of the selected profile (keeps selection)."""
+        if not self.keyboard:
+            return
         rows = getattr(self.keyboard, "rows", 6)
         cols = getattr(self.keyboard, "cols", 20)
 
@@ -1256,6 +1318,8 @@ class AnalogMatrixEditor(BasicEditor):
         )
         logging.info("AnalogMatrix: _apply_global_defaults: success=%s", success)
         if success:
+            # Keys in Global mode now inherit the new values
+            self._reload_key_settings()
             _show_info(
                 self.tabs,
                 tr("AnalogMatrix", "Applied"),
@@ -1343,10 +1407,6 @@ class AnalogMatrixEditor(BasicEditor):
         profile = self.profile_selector.currentData()
         if profile is None:
             profile = 0
-        slot = self.dks_slot_selector.currentData()
-        if slot is None:
-            slot = 0
-
         # Parse travel thresholds (convert mm back to 0.1mm int)
         shallow_act = int(round(self.dks_shallow_act.value() * 10))
         shallow_deact = int(round(self.dks_shallow_deact.value() * 10))
@@ -1381,13 +1441,35 @@ class AnalogMatrixEditor(BasicEditor):
             )
             return
 
+        # Slot allocation as in the Keychron Launcher: a key that already has
+        # DKS keeps its own slot, other keys take the first unused slot.
+        # Sharing one slot between keys is avoided.
+        okmc_count = getattr(self.keyboard, "keychron_analog_okmc_count", 0)
+        try:
+            slots = allocate_dks_slots(
+                selected, self.actuation_keyboard.key_settings, okmc_count
+            )
+        except DksSpaceFull:
+            _show_warning(
+                self.tabs,
+                tr("AnalogMatrix", "Space Full"),
+                tr(
+                    "AnalogMatrix",
+                    "Space full. Delete existing command to set a new one.\n"
+                    "(All {} DKS slots are in use; set a DKS key back to "
+                    "Regular or Rapid Trigger to free its slot.)",
+                ).format(okmc_count),
+            )
+            return
+
         errors = []
         for row, col in selected:
+            key_slot = slots[(row, col)]
             ok = self.keyboard.set_keychron_analog_advance_mode_dks(
                 profile,
                 row,
                 col,
-                slot,
+                key_slot,
                 shallow_act,
                 shallow_deact,
                 deep_act,
@@ -1395,8 +1477,11 @@ class AnalogMatrixEditor(BasicEditor):
                 keycodes,
                 actions,
             )
-            if not ok:
+            if ok:
+                self.actuation_keyboard.set_key_adv_mode(row, col, AKM_DKS, key_slot)
+            else:
                 errors.append((row, col))
+        self._refresh_dks_slot_labels()
 
         if errors:
             _show_warning(
@@ -1410,10 +1495,30 @@ class AnalogMatrixEditor(BasicEditor):
             _show_info(
                 self.tabs,
                 tr("AnalogMatrix", "Applied"),
-                tr("AnalogMatrix", "DKS slot {} applied to {} key(s).").format(
-                    slot, len(selected)
+                tr("AnalogMatrix", "DKS applied to {} key(s) (slot {}).").format(
+                    len(selected),
+                    ", ".join(
+                        str(v + 1) for v in sorted(set(slots.values()))
+                    ),
                 ),
             )
+
+    def _refresh_dks_slot_labels(self):
+        """Name each DKS slot after the key(s) using it."""
+        users = {}
+        for (row, col), cfg in self.actuation_keyboard.key_settings.items():
+            if cfg.get("adv_mode") == AKM_DKS:
+                users.setdefault(cfg.get("adv_mode_data", 0), []).append((row, col))
+        for i in range(self.dks_slot_selector.count()):
+            slot = self.dks_slot_selector.itemData(i)
+            keys = users.get(slot)
+            if keys:
+                text = tr("AnalogMatrix", "Slot {} - key {}").format(
+                    slot + 1, ", ".join("{},{}".format(r, c) for r, c in sorted(keys))
+                )
+            else:
+                text = tr("AnalogMatrix", "Slot {} (free)").format(slot + 1)
+            self.dks_slot_selector.setItemText(i, text)
 
     def _read_calibrated_value(self):
         """Read and display the calibrated zero/full travel values for a key."""
@@ -1482,9 +1587,9 @@ class AnalogMatrixEditor(BasicEditor):
             )
 
         # Update game controller mode
-        idx = self.gc_mode.findData(self.keyboard.keychron_analog_game_controller_mode)
-        if idx >= 0:
-            self.gc_mode.setCurrentIndex(idx)
+        gc_mode = self.keyboard.keychron_analog_game_controller_mode or 0
+        self.gc_xinput.setChecked(bool(gc_mode & GC_MASK_XINPUT))
+        self.gc_typing.setChecked(bool(gc_mode & GC_MASK_TYPING))
 
         # Update curve points
         for i, (x_spin, y_spin) in enumerate(self.curve_points):
@@ -1517,6 +1622,7 @@ class AnalogMatrixEditor(BasicEditor):
             self.dks_slot_selector.addItem(
                 tr("AnalogMatrix", "Slot {}").format(i + 1), i
             )
+        self._refresh_dks_slot_labels()
 
         # Load profile name
         profile = self.keyboard.keychron_analog_current_profile
@@ -1549,7 +1655,8 @@ class AnalogMatrixEditor(BasicEditor):
         # Reload global defaults for this profile
         self._reload_global_defaults()
         # Reload per-key actuation data for this profile
-        self._setup_actuation_keyboard()
+        self._reload_key_settings()
+        self._refresh_dks_slot_labels()
         # Reload SOCD from firmware for this profile
         self._populate_socd_from_firmware()
         # Reload DKS slot 0 if available
@@ -1616,7 +1723,8 @@ class AnalogMatrixEditor(BasicEditor):
                 self.keyboard.reset_keychron_analog_profile(profile)
                 # Refresh UI with the reset profile's data
                 self._reload_global_defaults()
-                self._setup_actuation_keyboard()
+                self._reload_key_settings()
+                self._refresh_dks_slot_labels()
                 self._populate_socd_from_firmware()
                 if self.dks_slot_selector.count() > 0:
                     self._on_dks_slot_changed()
@@ -1653,7 +1761,7 @@ class AnalogMatrixEditor(BasicEditor):
         profile = self.profile_selector.currentData()
         mode = self.key_mode.currentData()
 
-        # Firmware rejects modes > AKM_RAPID for global config
+        # Only basic modes can be written with AMC_SET_TRAVEL
         # (profile.c: if mode > AKM_RAPID ... return false)
         if mode > AKM_RAPID:
             _show_warning(
@@ -1667,17 +1775,26 @@ class AnalogMatrixEditor(BasicEditor):
             )
             return
 
-        act_pt = int(round(self.actuation_point.value() * 10))  # Convert to 0.1mm units
-        sens = int(round(self.rt_sensitivity.value() * 10))
-        rls_sens = int(round(self.rt_release_sensitivity.value() * 10))
+        act_pt, sens, rls_sens = self._travel_values(mode)
+
+        # entire=True would only rewrite the profile's global slot, which
+        # keys with their own values ignore. Write every key instead.
+        rows = self.keyboard.rows
+        cols = min(self.keyboard.cols, 24)
+        row_mask = [(1 << cols) - 1] * rows
 
         if self.keyboard.set_keychron_analog_travel(
-            profile, mode, act_pt, sens, rls_sens, entire=True
+            profile, mode, act_pt, sens, rls_sens, entire=False, row_mask=row_mask
         ):
+            self._reload_key_settings()
             _show_info(
                 self.tabs,
                 tr("AnalogMatrix", "Applied"),
-                tr("AnalogMatrix", "Settings applied to all keys."),
+                tr(
+                    "AnalogMatrix",
+                    "Settings applied to all keys. Keys with Dynamic Keystroke, "
+                    "Gamepad or Toggle keep that mode.",
+                ),
             )
         else:
             _show_warning(
@@ -1708,6 +1825,7 @@ class AnalogMatrixEditor(BasicEditor):
                 )
             )
             if calib_type == CALIB_ZERO_TRAVEL_MANUAL:
+                self._calib_all_done_at = None
                 self.btn_calib_zero.setEnabled(False)
                 self.btn_calib_full.setEnabled(False)
                 self._start_calibration_polling()
@@ -1746,26 +1864,63 @@ class AnalogMatrixEditor(BasicEditor):
             return
 
         cali_state = state.get("state", CALIB_OFF)
+        # Calibration is complete only when every key of the layout reports
+        # calibrated (Keychron Launcher rule). Firmware's own "done" check
+        # uses its analog matrix mask instead.
+        keys = self.actuation_keyboard.get_matrix_keys()
+        missing = calibration_missing_keys(keys, state.get("rows", []))
+        all_done = bool(keys) and not missing
+
         if cali_state == CALIB_ZERO_TRAVEL_MANUAL:
             self.calib_status.setText(
                 tr("AnalogMatrix", "Status: Calibrating zero point...")
             )
             self.btn_calib_full.setEnabled(False)
         elif cali_state == CALIB_FULL_TRAVEL_MANUAL:
-            self.calib_status.setText(
-                tr("AnalogMatrix", "Status: Calibrating full travel...")
-            )
+            if all_done:
+                # Like the Launcher: report success, then save and exit
+                # after a short delay if firmware has not exited by itself.
+                now = time.monotonic()
+                if self._calib_all_done_at is None:
+                    self._calib_all_done_at = now
+                self.calib_status.setText(
+                    tr("AnalogMatrix", "Status: All keys calibrated, saving...")
+                )
+                if now - self._calib_all_done_at >= 4.0:
+                    # Only try once; a failure shows its own warning
+                    self._calib_all_done_at = float("inf")
+                    self.start_calibration(CALIB_SAVE_AND_EXIT)
+                    self.calib_status.setText(
+                        tr("AnalogMatrix", "Status: Calibration complete")
+                    )
+                    return
+            else:
+                self._calib_all_done_at = None
+                self.calib_status.setText(
+                    tr(
+                        "AnalogMatrix",
+                        "Status: Calibrating full travel... press every key all "
+                        "the way down ({} of {} keys left)",
+                    ).format(len(missing), len(keys))
+                )
             self.btn_calib_full.setEnabled(True)
         elif cali_state == CALIB_OFF:
-            calibrated = state.get("calibrated", 0)
-            if calibrated & 0x02:
+            if all_done:
                 self.calib_status.setText(
                     tr("AnalogMatrix", "Status: Calibration complete")
+                )
+            elif keys and len(missing) < len(keys):
+                self.calib_status.setText(
+                    tr(
+                        "AnalogMatrix",
+                        "Status: Calibration ended, {} key(s) not calibrated",
+                    ).format(len(missing))
                 )
             else:
                 self.calib_status.setText(
                     tr("AnalogMatrix", "Status: Not calibrating")
                 )
+            self._calib_all_done_at = None
             self.btn_calib_zero.setEnabled(True)
             self.btn_calib_full.setEnabled(False)
             self._stop_calibration_polling()
@@ -1811,8 +1966,10 @@ class AnalogMatrixEditor(BasicEditor):
         """Handle game controller mode change."""
         if self._updating or not self.keyboard:
             return
-        mode = self.gc_mode.currentData()
-        if mode is not None:
+        mode = (GC_MASK_XINPUT if self.gc_xinput.isChecked() else 0) | (
+            GC_MASK_TYPING if self.gc_typing.isChecked() else 0
+        )
+        if mode != self.keyboard.keychron_analog_game_controller_mode:
             self.keyboard.set_keychron_analog_game_controller_mode(mode)
 
     def on_curve_changed(self):
@@ -1828,6 +1985,14 @@ class AnalogMatrixEditor(BasicEditor):
         curve = [
             (x_spin.value(), y_spin.value()) for x_spin, y_spin in self.curve_points
         ]
+        xs = [x for x, _ in curve]
+        if xs != sorted(xs):
+            _show_warning(
+                self.tabs,
+                tr("AnalogMatrix", "Invalid Curve"),
+                tr("AnalogMatrix", "Curve points must be in order of increasing travel (X)."),
+            )
+            return
         if self.keyboard.set_keychron_analog_curve(curve):
             _show_info(
                 self.tabs,

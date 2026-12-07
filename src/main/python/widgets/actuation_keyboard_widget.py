@@ -50,14 +50,42 @@ class ActuationKeyboardWidget(KeyboardWidget):
     def set_key_setting(
         self, row, col, mode, actuation_point, sensitivity, release_sensitivity
     ):
-        """Set actuation settings for a single key."""
-        self.key_settings[(row, col)] = {
-            "mode": mode,
-            "actuation_point": actuation_point,
-            "sensitivity": sensitivity,
-            "release_sensitivity": release_sensitivity,
-        }
+        """Set actuation settings for a single key (keeps its advance mode fields)."""
+        settings = dict(self.key_settings.get((row, col), {}))
+        settings.update(
+            {
+                "mode": mode,
+                "actuation_point": actuation_point,
+                "sensitivity": sensitivity,
+                "release_sensitivity": release_sensitivity,
+            }
+        )
+        self.key_settings[(row, col)] = settings
         self.update()
+
+    def set_key_adv_mode(self, row, col, adv_mode, adv_mode_data=0):
+        """Record a key's advance mode (0, AKM_DKS, AKM_GAMEPAD, AKM_TOGGLE)."""
+        settings = dict(self.key_settings.get((row, col), {}))
+        settings["adv_mode"] = adv_mode
+        settings["adv_mode_data"] = adv_mode_data
+        settings["js_axis"] = adv_mode_data
+        self.key_settings[(row, col)] = settings
+        self.update()
+
+    @staticmethod
+    def _is_matrix_key(key):
+        # Decals carry a dummy (0, 0) position; encoders have no row/col
+        return (
+            key.desc.row is not None
+            and key.desc.col is not None
+            and not key.desc.decal
+        )
+
+    def get_matrix_keys(self):
+        """(row, col) of every key shown in the current layout (no decals/encoders)."""
+        return sorted(
+            {(k.desc.row, k.desc.col) for k in self.widgets if self._is_matrix_key(k)}
+        )
 
     def get_key_setting(self, row, col):
         """Get actuation settings for a key, or None if not set."""
@@ -67,7 +95,7 @@ class ActuationKeyboardWidget(KeyboardWidget):
         """Get list of (row, col) tuples for all selected keys."""
         keys = []
         for key in self.selected_keys:
-            if key.desc.row is not None and key.desc.col is not None:
+            if self._is_matrix_key(key) and (key.desc.row, key.desc.col) not in keys:
                 keys.append((key.desc.row, key.desc.col))
         return keys
 
@@ -75,7 +103,7 @@ class ActuationKeyboardWidget(KeyboardWidget):
         """Select all keys."""
         self.selected_keys.clear()
         for key in self.widgets:
-            if key.desc.row is not None and key.desc.col is not None:
+            if self._is_matrix_key(key):
                 self.selected_keys.add(key)
         self.update()
 
@@ -98,7 +126,7 @@ class ActuationKeyboardWidget(KeyboardWidget):
         key, _ = self.hit_test(ev.pos())
 
         if key is not None:
-            if key.desc.row is not None and key.desc.col is not None:
+            if self._is_matrix_key(key):
                 if self.multi_select:
                     # Toggle selection
                     if key in self.selected_keys:
@@ -195,7 +223,7 @@ class ActuationKeyboardWidget(KeyboardWidget):
             is_selected = key in self.selected_keys
             settings = (
                 self.key_settings.get((row, col))
-                if row is not None and col is not None
+                if self._is_matrix_key(key)
                 else None
             )
 
@@ -227,11 +255,16 @@ class ActuationKeyboardWidget(KeyboardWidget):
             qp.drawPath(key.foreground_draw_path)
 
             # Draw actuation value text
-            if row is not None and col is not None:
+            if self._is_matrix_key(key):
                 qp.setFont(font)
                 if settings:
                     actuation_point = settings.get("actuation_point", 20)
                     mode = settings.get("mode", 0)
+                    # An advance mode (stored as AKM_DKS/GAMEPAD/TOGGLE)
+                    # overrides the basic mode in firmware
+                    adv_mode = settings.get("adv_mode", 0)
+                    if adv_mode:
+                        mode = adv_mode
                     # Format as mm value
                     mm_value = actuation_point / 10.0
                     text = f"{mm_value:.1f}"

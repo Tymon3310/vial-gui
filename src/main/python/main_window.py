@@ -116,7 +116,7 @@ class MainWindow(QMainWindow):
         self.keychron_settings = KeychronSettings()
         self.snap_click = SnapClickEditor()
         self.keychron_rgb = KeychronRGBEditor(self.layout_editor)
-        self.analog_matrix = AnalogMatrixEditor()
+        self.analog_matrix = AnalogMatrixEditor(self.layout_editor)
 
         self.editors = [
             (self.keymap_editor, "Keymap"),

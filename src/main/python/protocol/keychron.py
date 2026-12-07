@@ -315,6 +315,65 @@ KC_SUCCESS = 0
 KC_FAIL = 1
 
 
+class DksSpaceFull(Exception):
+    """No free OKMC (DKS) slot left in the profile."""
+
+
+def allocate_dks_slots(keys, key_configs, okmc_count):
+    """
+    Pick an OKMC (DKS) slot for each key, like the Keychron Launcher does:
+    a key that already has DKS keeps its own slot, any other key gets the
+    first slot no key in the profile uses. Raises DksSpaceFull when a key
+    cannot get a slot (nothing is written in that case).
+
+    Args:
+        keys: iterable of (row, col) to assign DKS to.
+        key_configs: dict (row, col) -> config dict with adv_mode and
+            adv_mode_data (as returned by get_keychron_analog_key_configs).
+        okmc_count: number of OKMC slots in the profile.
+
+    Returns:
+        dict (row, col) -> slot index.
+    """
+    key_configs = key_configs or {}
+    used = set()
+    for cfg in key_configs.values():
+        if cfg.get("adv_mode") == AKM_DKS:
+            slot = cfg.get("adv_mode_data", 0)
+            if slot < okmc_count:
+                used.add(slot)
+
+    result = {}
+    for key in keys:
+        cfg = key_configs.get(tuple(key), {})
+        slot = cfg.get("adv_mode_data", 0)
+        if cfg.get("adv_mode") == AKM_DKS and slot < okmc_count:
+            result[tuple(key)] = slot
+            continue
+        free = next((i for i in range(okmc_count) if i not in used), None)
+        if free is None:
+            raise DksSpaceFull()
+        used.add(free)
+        result[tuple(key)] = free
+    return result
+
+
+def calibration_missing_keys(keys, row_masks):
+    """
+    Return the (row, col) keys whose calibration bit is not set.
+
+    Calibration is complete only when every real key reports calibrated
+    (Keychron Launcher rule). row_masks is the per-row bitmask list from
+    get_keychron_calibration_state()["rows"].
+    """
+    missing = []
+    for row, col in keys:
+        mask = row_masks[row] if row < len(row_masks) else 0
+        if not (mask >> col) & 1:
+            missing.append((row, col))
+    return missing
+
+
 class ProtocolKeychron(BaseProtocol):
     """Keychron-specific protocol mixin for the Keyboard class."""
 
@@ -1927,11 +1986,20 @@ class ProtocolKeychron(BaseProtocol):
             retries=3,
         )
         if data[0] == KC_ANALOG_MATRIX and data[1] == AMC_GET_CALIBRATE_STATE:
+            # Per-row 24-bit LE bitmask of keys whose full travel was
+            # calibrated in the current manual run (calib_state_matrix).
+            rows = []
+            for r in range(getattr(self, "rows", 0)):
+                off = 4 + r * 3
+                if off + 3 > len(data):
+                    break
+                rows.append(data[off] | (data[off + 1] << 8) | (data[off + 2] << 16))
             return {
                 "calibrated": data[
                     2
                 ],  # bitmask: bit0=zero calibrated, bit1=full calibrated
                 "state": data[3],  # current calibration state enum
+                "rows": rows,
             }
         return None
 
@@ -1991,10 +2059,12 @@ class ProtocolKeychron(BaseProtocol):
             Dict mapping (row, col) -> settings dict, or None on failure.
             Each settings dict contains:
             - mode: 0=Global, 1=Regular, 2=Rapid
-            - actuation_point: 0-40 (0.1mm units, 0=use global)
-            - sensitivity: 0-40 (0.1mm units, 0=use global)
-            - release_sensitivity: 0-40 (0.1mm units, 0=use global)
-            - adv_mode: 0-5 (advance mode type)
+            - actuation_point: 1-39 (0.1mm units; global value if the key's is 0)
+            - sensitivity: 0.1mm units (global value if the key's is 0)
+            - release_sensitivity: 0.1mm units (global value if the key's is 0)
+            - adv_mode: 0=none, AKM_DKS(3), AKM_GAMEPAD(4), AKM_TOGGLE(5).
+              Note: the profile stores AKM_* values here, not the
+              ADV_MODE_* request codes used by AMC_SET_ADVANCE_MODE.
             - adv_mode_data: raw byte (okmc_idx for DKS, js_axis for Gamepad)
             - js_axis: alias of adv_mode_data for Gamepad keys
         """
@@ -2049,12 +2119,14 @@ class ProtocolKeychron(BaseProtocol):
             for col in range(cols):
                 if idx + 4 <= len(all_data):
                     key_data = all_data[idx : idx + 4]
-                    config = self._parse_analog_key_config(key_data)
+                    config = self._parse_analog_key_config(
+                        key_data, apply_defaults=False
+                    )
 
-                    # If values are 0, inherit actuation params from global
-                    # (adv_mode/adv_mode_data are per-key, never inherited)
-                    if config["mode"] == 0:
-                        config["mode"] = global_config["mode"]
+                    # A 0 field means "use the profile's global value" (firmware
+                    # update_key_config). mode stays AKM_GLOBAL so the UI can
+                    # show that the key follows the global setting.
+                    # adv_mode/adv_mode_data are per-key, never inherited.
                     if config["actuation_point"] == 0:
                         config["actuation_point"] = global_config["actuation_point"]
                     if config["sensitivity"] == 0:
@@ -2080,9 +2152,12 @@ class ProtocolKeychron(BaseProtocol):
 
         return key_configs
 
-    def _parse_analog_key_config(self, data):
+    def _parse_analog_key_config(self, data, apply_defaults=True):
         """
         Parse a 4-byte analog_key_config_t structure.
+
+        With apply_defaults=False the raw field values are returned, so a 0
+        (= "use the profile's global value") stays 0 and can be inherited.
 
         Layout:
         - Byte 0: mode:2 (bits 0-1), act_pt:6 (bits 2-7)
@@ -2117,6 +2192,17 @@ class ProtocolKeychron(BaseProtocol):
         rpd_trig_sen_deact = ((byte1 >> 6) & 0x03) | ((byte2 & 0x0F) << 2)
         adv_mode = (byte2 >> 4) & 0x0F
         adv_mode_data = byte3
+
+        if not apply_defaults:
+            return {
+                "mode": mode,
+                "actuation_point": act_pt,
+                "sensitivity": rpd_trig_sen,
+                "release_sensitivity": rpd_trig_sen_deact,
+                "adv_mode": adv_mode,
+                "adv_mode_data": adv_mode_data,
+                "js_axis": adv_mode_data,
+            }
 
         return {
             "mode": mode if mode > 0 else 1,  # Treat 0 (global) as regular
