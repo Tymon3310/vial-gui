@@ -318,3 +318,25 @@ class TestKeychronDksAllocation(unittest.TestCase):
         self.assertEqual(allocate_dks_slots([(0, 1)], cfgs, 2), {(0, 1): 1})
         with self.assertRaises(DksSpaceFull):
             allocate_dks_slots([(0, 2)], cfgs, 2)
+
+
+class TestKeychronMixedRgb(unittest.TestCase):
+    def test_effect_ids_follow_qmk_order(self):
+        from protocol.keychron import mixed_rgb_effect_ids
+
+        # Breathing (VialRGB 6) is QMK effect 2 when only solid color and
+        # breathing are compiled in; pixel rain (43) comes before typing
+        # heatmap (29) in QMK order.
+        self.assertEqual(mixed_rgb_effect_ids({0, 2, 6}), [0, 2, 6])
+        self.assertEqual(mixed_rgb_effect_ids({0, 2, 29, 43, 48, 49}), [0, 2, 43, 29])
+
+    def test_set_effect_list_updates_cache(self):
+        kb = _FakeAnalog(b"", 1, 1)
+        kb.keychron_mixed_rgb_effects = [[{"effect": 0}, {"effect": 0}]]
+        kb.keychron_mixed_rgb_regions = [0, 0, 0]
+        orig = kb.usb_send
+        kb.usb_send = lambda dev, data, retries=1: bytes(data[:2]) + b"\x00" * 30
+        self.assertTrue(kb.set_mixed_rgb_effect_list(0, 1, [{"effect": 3, "hue": 9}]))
+        self.assertEqual(kb.keychron_mixed_rgb_effects[0][1]["effect"], 3)
+        self.assertTrue(kb.set_mixed_rgb_regions(1, [1, 1]))
+        self.assertEqual(kb.keychron_mixed_rgb_regions, [0, 1, 1])

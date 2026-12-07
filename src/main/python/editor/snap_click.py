@@ -7,6 +7,7 @@ similar to what fighting game controllers or Hall Effect keyboards offer,
 but for standard mechanical switches.
 """
 
+import logging
 from PyQt5 import QtCore
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import (
@@ -222,8 +223,17 @@ class SnapClickEditor(BasicEditor):
         return kb.has_keychron_snap_click() and kb.keychron_snap_click_count > 0
 
     def rebuild(self, device):
+        # Flush a pending debounced EEPROM save to the previous keyboard
+        # before switching (or losing) the device
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            try:
+                self._do_save()
+            except Exception:
+                logging.exception("Keychron: pending save failed")
         super().rebuild(device)
         if not self.valid():
+            self.keyboard = None
             return
 
         self.keyboard = device.keyboard

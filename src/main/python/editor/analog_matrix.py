@@ -1548,11 +1548,6 @@ class AnalogMatrixEditor(BasicEditor):
 
     def rebuild(self, device):
         super().rebuild(device)
-        if not self.valid():
-            return
-
-        self.keyboard = device.keyboard
-        self._updating = True
 
         # Stop any running realtime monitoring timer from previous device
         if self.realtime_timer:
@@ -1560,6 +1555,13 @@ class AnalogMatrixEditor(BasicEditor):
             self.realtime_timer = None
             self.btn_start_realtime.setText(tr("AnalogMatrix", "Start Monitoring"))
         self._stop_calibration_polling()
+
+        if not self.valid():
+            self.keyboard = None
+            return
+
+        self.keyboard = device.keyboard
+        self._updating = True
         self.calib_status.setText(tr("AnalogMatrix", "Status: Not calibrating"))
         self.btn_calib_zero.setEnabled(True)
         self.btn_calib_full.setEnabled(False)

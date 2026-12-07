@@ -37,7 +37,11 @@ import sys
 
 from editor.basic_editor import BasicEditor
 from editor.rgb_configurator import VIALRGB_EFFECTS
-from protocol.keychron import PER_KEY_RGB_TYPE_NAMES, PER_KEY_RGB_SOLID
+from protocol.keychron import (
+    PER_KEY_RGB_TYPE_NAMES,
+    PER_KEY_RGB_SOLID,
+    mixed_rgb_effect_ids,
+)
 from util import tr
 from vial_device import VialKeyboard
 from widgets.rgb_keyboard_widget import RGBKeyboardWidget
@@ -466,8 +470,17 @@ class KeychronRGBEditor(BasicEditor):
         return kb.has_keychron_rgb()
 
     def rebuild(self, device):
+        # Flush a pending debounced EEPROM save to the previous keyboard
+        # before switching (or losing) the device
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            try:
+                self._do_save()
+            except Exception:
+                logging.exception("Keychron: pending save failed")
         super().rebuild(device)
         if not self.valid():
+            self.keyboard = None
             return
 
         self.keyboard = device.keyboard
@@ -499,6 +512,11 @@ class KeychronRGBEditor(BasicEditor):
             self.indicator_numlock.setChecked(bool(mask & 0x01))
             self.indicator_capslock.setChecked(bool(mask & 0x02))
             self.indicator_scrolllock.setChecked(bool(mask & 0x04))
+            # Only offer indicators the board has an LED for
+            avail = cfg.get("available_mask", 0x07)
+            self.indicator_numlock.setVisible(bool(avail & 0x01))
+            self.indicator_capslock.setVisible(bool(avail & 0x02))
+            self.indicator_scrolllock.setVisible(bool(avail & 0x04))
             self.indicator_color.set_hsv(
                 cfg.get("hue", 0), cfg.get("sat", 255), cfg.get("val", 255)
             )
@@ -807,7 +825,9 @@ class KeychronRGBEditor(BasicEditor):
 
     def _update_indicator_config(self):
         """Send updated indicator config to keyboard."""
-        mask = 0
+        # Keep the bits this editor has no checkbox for (Compose, Kana)
+        cfg = self.keyboard.keychron_os_indicator_config or {}
+        mask = cfg.get("disable_mask", 0) & ~0x07
         if self.indicator_numlock.isChecked():
             mask |= 0x01
         if self.indicator_capslock.isChecked():
@@ -927,6 +947,11 @@ class KeychronRGBEditor(BasicEditor):
         effects_per_layer = self.keyboard.keychron_mixed_rgb_effects_per_layer
         all_effects = self.keyboard.keychron_mixed_rgb_effects
 
+        mixed_effect_ids = mixed_rgb_effect_ids(
+            getattr(self.keyboard, "rgb_supported_effects", None)
+        )
+        effect_names = {eff.idx: eff.name for eff in VIALRGB_EFFECTS}
+
         for region in range(layers):
             tab = QWidget()
             tab_layout = QVBoxLayout()
@@ -951,8 +976,13 @@ class KeychronRGBEditor(BasicEditor):
                 # Effect dropdown
                 effect_combo = QComboBox()
                 effect_combo.addItem(tr("KeychronRGB", "Disabled"), 0)
-                for eff in VIALRGB_EFFECTS[1:]:  # Skip "Disable"
-                    effect_combo.addItem(eff.name, eff.idx)
+                # Firmware stores QMK effect numbers here, not VialRGB IDs
+                for qmk_id, vialrgb_id in enumerate(mixed_effect_ids):
+                    if qmk_id == 0 or vialrgb_id == 1:  # off / direct control
+                        continue
+                    effect_combo.addItem(
+                        effect_names.get(vialrgb_id, str(vialrgb_id)), qmk_id
+                    )
                 effect_combo.setMinimumWidth(150)
 
                 # Set current value
@@ -1160,8 +1190,9 @@ class KeychronRGBEditor(BasicEditor):
         if slot >= len(effects):
             return
 
-        # Update the specific fields
-        eff = effects[slot]
+        # Update a copy; the protocol updates its cache only when the
+        # firmware accepts the write
+        eff = dict(effects[slot])
         if "effect" in kwargs:
             eff["effect"] = kwargs["effect"]
         if "hue" in kwargs:
@@ -1174,5 +1205,12 @@ class KeychronRGBEditor(BasicEditor):
             eff["time"] = kwargs["time"]
 
         # Send updated effect to keyboard
-        self.keyboard.set_mixed_rgb_effect_list(region, slot, [eff])
-        self._schedule_save()
+        if self.keyboard.set_mixed_rgb_effect_list(region, slot, [eff]):
+            self._schedule_save()
+        else:
+            logging.warning(
+                "KeychronRGB: firmware rejected effect %s for region %d slot %d",
+                eff,
+                region,
+                slot,
+            )

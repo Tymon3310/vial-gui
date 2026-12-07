@@ -314,6 +314,29 @@ GC_MASK_TYPING = 0x02
 KC_SUCCESS = 0
 KC_FAIL = 1
 
+# VialRGB effect IDs in the order QMK numbers its rgb_matrix effects
+# (quantum/rgb_matrix/animations/rgb_matrix_effects.inc). Mixed RGB stores
+# raw QMK effect numbers, which count only the effects compiled in. QMK
+# effects without a VialRGB ID (flower blooming, pixel flow, starlight,
+# riverflow) are not enabled on any Keychron board.
+_QMK_EFFECT_ORDER_VIALRGB = [
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+    21, 22, 23, 24, 25, 26, 27, 28, 43, 44, 29, 30, 31, 32, 33, 34, 35,
+    36, 37, 38, 39, 40, 41, 42, 1,
+]
+
+
+def mixed_rgb_effect_ids(supported_vialrgb):
+    """
+    VialRGB IDs usable in a Mixed RGB effect list, indexed by QMK effect
+    number: result[qmk_id] is the VialRGB ID (result[0] = 0 = off).
+
+    Keychron's own per-key/mixed effects come after these in QMK numbering
+    and are not valid inside a mixed effect list, so they are left out.
+    """
+    supported = set(supported_vialrgb or ())
+    return [0] + [v for v in _QMK_EFFECT_ORDER_VIALRGB if v in supported]
+
 
 class DksSpaceFull(Exception):
     """No free OKMC (DKS) slot left in the profile."""
@@ -883,6 +906,13 @@ class ProtocolKeychron(BaseProtocol):
                             entry["key1"],
                             entry["key2"],
                         )
+                else:
+                    # Keep later entries at their index
+                    logging.warning("Keychron: SNAP_CLICK_GET %d+%d failed", idx, count)
+                    for i in range(count):
+                        self.keychron_snap_click_entries.append(
+                            {"type": 0, "key1": 0, "key2": 0}
+                        )
                 idx += count
 
     def set_keychron_snap_click(self, index, snap_type, key1, key2):
@@ -1080,15 +1110,27 @@ class ProtocolKeychron(BaseProtocol):
                 and self.keychron_mixed_rgb_layers > 0
                 and self.keychron_led_count > 0
             ):
-                regions = rgb["mixed_rgb_regions"]
-                # Clamp to current LED count
-                regions = regions[: self.keychron_led_count]
-                self.set_mixed_rgb_regions(0, regions)
+                # Clamp to current LED count and region count; firmware
+                # rejects a whole batch with any region >= EFFECT_LAYERS
+                regions = [
+                    r if 0 <= r < self.keychron_mixed_rgb_layers else 0
+                    for r in rgb["mixed_rgb_regions"][: self.keychron_led_count]
+                ]
+                if not self.set_mixed_rgb_regions(0, regions):
+                    logging.warning("Keychron restore: mixed RGB regions failed")
             if "mixed_rgb_effects" in rgb and self.keychron_mixed_rgb_layers > 0:
+                per_layer = self.keychron_mixed_rgb_effects_per_layer
                 for region, effects in enumerate(rgb["mixed_rgb_effects"]):
                     if region >= self.keychron_mixed_rgb_layers:
                         break
-                    self.set_mixed_rgb_effect_list(region, 0, effects)
+                    # Firmware rejects writes past EFFECTS_PER_LAYER
+                    if not self.set_mixed_rgb_effect_list(
+                        region, 0, effects[:per_layer]
+                    ):
+                        logging.warning(
+                            "Keychron restore: mixed RGB effects of region %d failed",
+                            region,
+                        )
             # Flush all RGB changes to EEPROM
             self.save_keychron_rgb()
             # Restore the active VialRGB global effect (mode/speed/HSV).
@@ -1351,6 +1393,12 @@ class ProtocolKeychron(BaseProtocol):
                         self.keychron_per_key_colors.append(
                             (data[offset], data[offset + 1], data[offset + 2])
                         )
+                else:
+                    # Keep later LEDs at their index
+                    logging.warning(
+                        "Keychron: PER_KEY_RGB_GET_COLOR %d+%d failed", idx, count
+                    )
+                    self.keychron_per_key_colors.extend([(0, 0, 0)] * count)
                 idx += count
 
         # Get mixed RGB info
@@ -1437,7 +1485,7 @@ class ProtocolKeychron(BaseProtocol):
                 "disable_mask": disable_mask,
                 "hue": h,
                 "sat": s,
-                "val": v,
+                "val": max(v, 128),  # firmware raises lower values to 128
             }
             return True
         return False
@@ -1532,6 +1580,11 @@ class ProtocolKeychron(BaseProtocol):
                 and data[2] == KC_SUCCESS
             ):
                 return False
+            # Keep the cache in sync (editors and backups read it)
+            cache = self.keychron_mixed_rgb_regions
+            for i, r in enumerate(regions[offset : offset + batch]):
+                if idx + i < len(cache):
+                    cache[idx + i] = r
             idx += batch
             offset += batch
 
@@ -1637,6 +1690,12 @@ class ProtocolKeychron(BaseProtocol):
                 and data[2] == KC_SUCCESS
             ):
                 return False
+            # Keep the cache in sync (editors and backups read it)
+            if region < len(self.keychron_mixed_rgb_effects):
+                cache = self.keychron_mixed_rgb_effects[region]
+                for i in range(batch):
+                    if idx + i < len(cache):
+                        cache[idx + i] = dict(effects[offset + i])
             idx += batch
             offset += batch
 

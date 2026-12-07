@@ -65,7 +65,11 @@ class KeychronSettings(BasicEditor):
         debounce_layout.addWidget(QLabel(tr("KeychronSettings", "Time (ms):")), 1, 0)
         self.debounce_time = QSpinBox()
         self.debounce_time.setMinimum(0)
-        self.debounce_time.setMaximum(50)
+        # Firmware accepts 0-255 ms; a lower cap would silently rewrite
+        # larger values on the next change
+        self.debounce_time.setMaximum(255)
+        # Every SET is written to EEPROM: only send once typing is done
+        self.debounce_time.setKeyboardTracking(False)
         self.debounce_time.valueChanged.connect(self.on_debounce_changed)
         debounce_layout.addWidget(self.debounce_time, 1, 1)
 
@@ -128,6 +132,7 @@ class KeychronSettings(BasicEditor):
         self.wireless_backlit_time = QSpinBox()
         self.wireless_backlit_time.setMinimum(5)
         self.wireless_backlit_time.setMaximum(3600)
+        self.wireless_backlit_time.setKeyboardTracking(False)
         self.wireless_backlit_time.valueChanged.connect(self.on_wireless_changed)
         wireless_layout.addWidget(self.wireless_backlit_time, 1, 1)
 
@@ -137,6 +142,7 @@ class KeychronSettings(BasicEditor):
         self.wireless_idle_time = QSpinBox()
         self.wireless_idle_time.setMinimum(60)
         self.wireless_idle_time.setMaximum(7200)
+        self.wireless_idle_time.setKeyboardTracking(False)
         self.wireless_idle_time.valueChanged.connect(self.on_wireless_changed)
         wireless_layout.addWidget(self.wireless_idle_time, 2, 1)
 
