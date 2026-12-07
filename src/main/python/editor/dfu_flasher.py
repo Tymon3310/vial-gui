@@ -22,6 +22,7 @@ Web (Emscripten) flow:
 import datetime
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -125,10 +126,14 @@ def _run_streaming(cmd, line_cb, timeout=120):
         raise
 
 
+STM32_DFU_ID = "0483:df11"
+
+
 def _dfu_device_present():
-    """Return True if dfu-util can see at least one DFU device."""
-    rc, out = _run(["dfu-util", "-l"])
-    return rc == 0 and "Found DFU" in out
+    """Return True if dfu-util can see the STM32 DFU bootloader."""
+    # Filter on the ID we flash; any other DFU device must not count
+    rc, out = _run(["dfu-util", "-l", "-d", STM32_DFU_ID])
+    return rc == 0 and "found dfu: [{}]".format(STM32_DFU_ID) in out.lower()
 
 
 def _flash_dfu(firmware_path, log_cb, progress_cb):
@@ -148,7 +153,7 @@ def _flash_dfu(firmware_path, log_cb, progress_cb):
     cmd = [
         "dfu-util",
         "--device",
-        "0483:df11",
+        STM32_DFU_ID,
         "--alt",
         "0",
         "--dfuse-address",
@@ -165,7 +170,11 @@ def _flash_dfu(firmware_path, log_cb, progress_cb):
     # dfu-util has two phases: Erase (0–50% of bar) and Download (50–100%).
     _progress_re = re.compile(r"^(Erase|Download|Upload)\s+\[.*?\]\s+(\d+)%")
 
+    downloaded = []
+
     def _line_cb(line):
+        if "File downloaded successfully" in line or "Download done" in line:
+            downloaded.append(line)
         m = _progress_re.match(line)
         if m:
             phase = m.group(1)
@@ -191,6 +200,12 @@ def _flash_dfu(firmware_path, log_cb, progress_cb):
         )
 
     if rc == 0:
+        progress_cb(1.0)
+        return True, "Flash complete."
+    if rc == 74 and downloaded:
+        # STM32 ROM DFU often drops off the bus on ":leave" before
+        # answering the final status request; the image is written.
+        log_cb("dfu-util reported an error after the download; ignoring it.")
         progress_cb(1.0)
         return True, "Flash complete."
     else:
@@ -363,6 +378,13 @@ class DfuFlasher(BasicEditor):
             )
             return
 
+        # Check before rebooting the keyboard into its bootloader
+        if shutil.which("dfu-util") is None:
+            self.log(
+                "Error: dfu-util not found. Install dfu-util and make sure it is on PATH."
+            )
+            return
+
         self.log("Preparing to flash...")
         print("[dfu] desktop flash started: firmware =", self.selected_firmware_path)
         self.lock_ui()
@@ -391,8 +413,12 @@ class DfuFlasher(BasicEditor):
         except Exception as e:
             self.log("Warning: Could not read keyboard UID: {}".format(e))
 
-        # Unlock then jump to bootloader
-        Unlocker.unlock(self.device.keyboard)
+        # Unlock then jump to bootloader. A locked keyboard ignores the
+        # bootloader jump, so stop here if the unlock did not happen.
+        if not Unlocker.unlock(self.device.keyboard):
+            self.log("Error: keyboard was not unlocked; flashing cancelled.")
+            self.unlock_ui(force_refresh=False)
+            return
         self.log("Rebooting into DFU mode...")
         print("[dfu] desktop: unlocking and rebooting into DFU mode")
         try:
@@ -696,7 +722,9 @@ class DfuFlasher(BasicEditor):
 
     def _on_error(self, msg):
         self.log(msg)
-        self.unlock_ui(force_refresh=False)
+        # On desktop reset() already closed the device handle: refresh so
+        # the main window does not keep using a dead handle
+        self.unlock_ui(force_refresh=not IS_WEB)
 
     # ── Post-flash reconnect + restore (desktop only) ─────────────────────────
 
@@ -728,7 +756,13 @@ class DfuFlasher(BasicEditor):
 
     def _poll_keyboard_restore(self):
         """Called every second by QTimer to check if the keyboard is back."""
-        found = self._find_keyboard_with_uid(self.uid_restore)
+        try:
+            found = self._find_keyboard_with_uid(self.uid_restore)
+        except Exception as e:
+            # Never let an exception escape a timer slot (it would repeat
+            # every second); try again until the deadline
+            print("[dfu] desktop: probe failed:", e)
+            found = None
 
         if found is not None:
             self._restore_timer.stop()
@@ -778,7 +812,9 @@ class DfuFlasher(BasicEditor):
                 dev_uid = dev.get_uid()
                 if dev_uid and dev_uid == uid:
                     return dev
-            except OSError:
+            except (OSError, RuntimeError):
+                # VialDevice.open raises RuntimeError when the hidraw node
+                # is not openable yet after re-enumeration
                 pass
         return None
 

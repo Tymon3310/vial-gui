@@ -168,7 +168,13 @@ class VialBridgeKeyboard(VialKeyboard):
         # concurrent find_vial_devices() probe can open the same HID
         # device and steal reads.
         with _bridge_probe_lock:
-            self._open_locked(override_json)
+            try:
+                self._open_locked(override_json)
+            except Exception:
+                # Release the dongle; otherwise it stays claimed (macOS and
+                # Windows) until it is replugged
+                self.close()
+                raise
 
     def _open_locked(self, override_json):
         """Inner open — must be called with _bridge_probe_lock held."""

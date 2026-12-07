@@ -129,7 +129,12 @@ class KeymapEditor(BasicEditor):
                 hasattr(self.keyboard, "has_keychron_default_layer")
                 and self.keyboard.has_keychron_default_layer()
             ):
-                default_layer = self.keyboard.get_keychron_default_layer()
+                try:
+                    default_layer = self.keyboard.get_keychron_default_layer()
+                except (RuntimeError, OSError):
+                    # A failed query (e.g. over 2.4 GHz) must not abort the
+                    # rebuild of every following editor
+                    default_layer = -1
                 if 0 <= default_layer < self.keyboard.layers:
                     self.current_layer = default_layer
                     self.default_layer_label.setText(

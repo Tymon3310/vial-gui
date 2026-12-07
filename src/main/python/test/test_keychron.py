@@ -340,3 +340,33 @@ class TestKeychronMixedRgb(unittest.TestCase):
         self.assertEqual(kb.keychron_mixed_rgb_effects[0][1]["effect"], 3)
         self.assertTrue(kb.set_mixed_rgb_regions(1, [1, 1]))
         self.assertEqual(kb.keychron_mixed_rgb_regions, [0, 1, 1])
+
+
+class TestKeychronDfuDetection(unittest.TestCase):
+    def _host(self, reply):
+        kb = _FakeAnalog(b"", 1, 1)
+        kb.usb_send = lambda dev, data, retries=1: reply
+        return kb
+
+    def test_bootloader_type(self):
+        from protocol.keychron import ProtocolKeychron
+
+        def reply(chip, bl_type):
+            r = bytes([0xA7, 0x02, 0, 1, len(chip)]) + chip + bytes([2, 1, bl_type])
+            return r + b"\x00" * (32 - len(r))
+
+        for chip, bl, expected in [
+            (b"STM32F401", 1, True),
+            (b"WB32FQ95", 2, False),
+            (b"AT32F405", 0, False),
+        ]:
+            kb = _FakeAnalog(b"", 1, 1)
+            kb._init_keychron_attrs()
+            kb.keychron_misc_features = 0x01  # MISC_DFU_INFO is always set
+            kb.keychron_mcu_info = chip.decode()
+            kb.keychron_bl_type = bl
+            self.assertEqual(kb.has_keychron_dfu(), expected, chip)
+        # Old firmware without the type field: fall back to the MCU name
+        kb.keychron_bl_type = None
+        kb.keychron_mcu_info = "STM32L432"
+        self.assertTrue(kb.has_keychron_dfu())

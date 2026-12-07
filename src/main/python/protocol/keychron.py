@@ -411,6 +411,9 @@ class ProtocolKeychron(BaseProtocol):
         self.keychron_mcu_info = (
             ""  # MCU chip name from DFU_INFO_GET (e.g. "STM32L432")
         )
+        # Bootloader type from DFU_INFO_GET: 1=STM32 DFU, 2=WB32 DFU,
+        # 0=other (e.g. AT32), None=not reported
+        self.keychron_bl_type = None
 
         # Debounce settings
         self.keychron_debounce_type = DEBOUNCE_SYM_DEFER_GLOBAL
@@ -551,6 +554,11 @@ class ProtocolKeychron(BaseProtocol):
                 "utf-8", errors="ignore"
             )
             logging.info("Keychron: MCU chip: %s", self.keychron_mcu_info)
+            # Then: DFU_INFO_TYPE(2), len(1), bootloader type
+            t = 5 + chip_len
+            if t + 2 < len(data) and data[t] == 2 and data[t + 1] == 1:
+                self.keychron_bl_type = data[t + 2]
+                logging.info("Keychron: bootloader type: %d", self.keychron_bl_type)
 
         # Get misc protocol version and features
         data = self.usb_send(
@@ -654,10 +662,13 @@ class ProtocolKeychron(BaseProtocol):
 
     def has_keychron_dfu(self):
         """Check if STM32 DFU flashing is supported (stm32-dfu bootloader keyboards)."""
-        # Detected via MISC_DFU_INFO flag or MCU info string containing "STM32"
-        has_dfu_info = bool(getattr(self, "keychron_misc_features", 0) & MISC_DFU_INFO)
-        has_stm32_mcu = "STM32" in getattr(self, "keychron_mcu_info", "")
-        return has_dfu_info or has_stm32_mcu
+        # Every Keychron firmware reports MISC_DFU_INFO, including WB32/AT32
+        # boards the STM32 (0483:df11) flasher cannot handle. Use the
+        # bootloader type from DFU_INFO_GET; fall back to the MCU name.
+        bl_type = getattr(self, "keychron_bl_type", None)
+        if bl_type is not None:
+            return bl_type == 1
+        return getattr(self, "keychron_mcu_info", "").upper().startswith("STM32")
 
     def has_keychron_default_layer(self):
         """Check if KC_GET_DEFAULT_LAYER is supported."""
